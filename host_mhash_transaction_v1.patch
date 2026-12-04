@@ -1,0 +1,105 @@
+--- a/core/vmm_host_aspace.c
++++ b/core/vmm_host_aspace.c
+@@ -44,6 +44,22 @@
+         struct host_mhash_entry *entry;
+ };
+ static struct host_mhash_ctrl host_mhash;
++
++/*
++ * Serialize the complete Host mapping transaction, not just RB-tree access.
++ * A lookup must acquire its reference before a final unmap can remove it.
++ * New mappings and partial-unmap residues must also be published atomically
++ * with respect to other map/unmap operations.
++ *
++ * Lock order: host_memmap_lock -> VAPOOL / host_mhash.lock / Host MMU locks.
++ * The inner locks are acquired by their existing helpers. No lower layer may
++ * call back into host_memmap/host_memunmap while holding one of those locks.
++ * This path must not sleep or wait for another CPU to service an IPI.
++ */
++#ifdef CONFIG_SMP_CALL_TLB_INVALIDATE
++#error "Host mapping transaction lock requires hardware TLB broadcast"
++#endif
++static DEFINE_SPINLOCK(host_memmap_lock);
+ /* NOTE: Must be called with write lock held on host_mhash.lock */
+ static struct host_mhash_entry *__host_mhash_alloc(void)
+ {
+@@ -272,7 +288,8 @@
+         return VMM_OK;
+ }
+ 
+-static virtual_addr_t host_memmap(physical_addr_t pa,
++/* Caller holds host_memmap_lock. */
++static virtual_addr_t host_memmap_locked(physical_addr_t pa,
+                                   virtual_size_t sz,
+                                   u32 mem_flags,
+                                   bool use_hugepage,
+@@ -353,7 +370,24 @@
+         }
+         return va + (pa & page_mask);
+ }
+-static int host_memunmap(virtual_addr_t va,
++static virtual_addr_t host_memmap(physical_addr_t pa,
++                                  virtual_size_t sz,
++                                  u32 mem_flags,
++                                  bool use_hugepage,
++                                  bool do_mem_config)
++{
++        irq_flags_t flags;
++        virtual_addr_t va;
++
++        vmm_spin_lock_irqsave(&host_memmap_lock, flags);
++        va = host_memmap_locked(pa, sz, mem_flags,
++                               use_hugepage, do_mem_config);
++        vmm_spin_unlock_irqrestore(&host_memmap_lock, flags);
++        return va;
++}
++
++/* Caller holds host_memmap_lock. */
++static int host_memunmap_locked(virtual_addr_t va,
+                          virtual_size_t sz,
+                          bool use_hugepage,
+                          bool do_mem_config)
+@@ -403,6 +437,20 @@
+         }
+         return VMM_OK;
+ }
++static int host_memunmap(virtual_addr_t va,
++                         virtual_size_t sz,
++                         bool use_hugepage,
++                         bool do_mem_config)
++{
++        irq_flags_t flags;
++        int rc;
++
++        vmm_spin_lock_irqsave(&host_memmap_lock, flags);
++        rc = host_memunmap_locked(va, sz, use_hugepage, do_mem_config);
++        vmm_spin_unlock_irqrestore(&host_memmap_lock, flags);
++        return rc;
++}
++
+ /* Started by AICoder, pid:vb17cv9372i6989149b60b12c0a7a92ff73642a4 */
+ static virtual_addr_t host_alloc_aligned_pages(u32 page_count,
+                                                u32 align_order,
+@@ -498,13 +546,18 @@
+ int vmm_host_memunmap(virtual_addr_t va)
+ {
+         int rc;
++        irq_flags_t flags;
+         virtual_addr_t alloc_va;
+         virtual_size_t alloc_sz;
++
++        /* Keep the VAPOOL lookup and final release in the same transaction. */
++        vmm_spin_lock_irqsave(&host_memmap_lock, flags);
+         rc = vmm_host_vapool_find(va, &alloc_va, &alloc_sz);
+-        if (rc) {
+-                return rc;
+-        }
+-        return host_memunmap(alloc_va, alloc_sz, false, false);
++        if (!rc) {
++                rc = host_memunmap_locked(alloc_va, alloc_sz, false, false);
++        }
++        vmm_spin_unlock_irqrestore(&host_memmap_lock, flags);
++        return rc;
+ }
+ u32 vmm_host_hugepage_shift(void)
+ {
