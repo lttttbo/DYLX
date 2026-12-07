@@ -1,0 +1,595 @@
+--- a/libs/wboxtest/interrupt/test_irq_priority.c
++++ b/libs/wboxtest/interrupt/test_irq_priority.c
+@@ -5,6 +5,47 @@
+ #define MODULE_IPRIORITY (WBOXTEST_IPRIORITY + 1)
+ #define MODULE_INIT test_irq_priority_init
+ #define MODULE_EXIT test_irq_priority_exit
++
++/* Diagnostic state only: no change to test decisions or resource lifetime. */
++#include <vmm_heap.h>
++#define IPD_U(v) ((unsigned long long)(v))
++enum ipd_op {
++	IPD_REGISTER,
++	IPD_PRIORITY,
++	IPD_UNMASK,
++	IPD_TRIGGER,
++	IPD_RAISE,
++	IPD_UNREGISTER,
++	IPD_OP_COUNT
++};
++struct ipd_api {
++	u32 calls;
++	u32 errors;
++	u32 first_irq;
++	int first_rc;
++	u32 last_irq;
++	int last_rc;
++};
++struct ipd_data {
++	u32 run;
++	u32 phase;
++	u64 round;
++	u64 heap_start;
++	u64 heap_case4;
++	u64 heap_registered;
++	u64 sum_before[2];
++	u64 count_before[2];
++	u64 trigger_ns;
++	u64 compared[2];
++	u32 callback_cpu[2];
++	u32 duplicate[2];
++	bool compared_valid;
++	bool dumped;
++	bool cleanup;
++	struct ipd_api api[IPD_OP_COUNT];
++};
++static struct ipd_data ipd;
++
+ #define HIGH_PRIO 1UL
+ #define LOW_PRIO 0UL
+ // 标记用于避免重复触发中断
+@@ -19,6 +60,179 @@
+ u64 low_priority_trigger_count = 0UL;
+ u32 current_index = 0U;
+ u64 exec_order[2];
++
++/* IRQPD is a diagnostic prefix, not a new unittest module. */
++static int ipd_api_result(enum ipd_op op, u32 irq, int rc)
++{
++	struct ipd_api *a = &ipd.api[op];
++
++	a->calls++;
++	a->last_irq = irq;
++	a->last_rc = rc;
++	if (rc) {
++		if (!a->errors) {
++			a->first_irq = irq;
++			a->first_rc = rc;
++		}
++		a->errors++;
++	}
++	return rc;
++}
++
++#define IPD_CALL(op, irq, expr) ipd_api_result((op), (u32)(irq), (expr))
++
++static void ipd_order_note(u32 handler)
++{
++	if (current_index >= sizeof(exec_order) / sizeof(exec_order[0])) {
++		vmm_printf("IRQPD ORDER_OOB case=%u handler=%u index=%u capacity=2\n",
++			   ipd.phase, handler, current_index);
++	}
++	/* Deliberately do not change current_index or the original write. */
++}
++
++static void ipd_checkpoint(const char *tag, int rc)
++{
++	vmm_printf("IRQPD %s run=%u case=%u rc=%d cpu=%u free=%llu index=%u\n",
++		   tag, ipd.run, ipd.phase, rc, vmm_smp_processor_id(),
++		   IPD_U(vmm_normal_heap_free_size()), current_index);
++}
++
++static void ipd_round_begin(void)
++{
++	ipd.round++;
++	ipd.sum_before[0] = high_priority_latency_sum;
++	ipd.sum_before[1] = low_priority_latency_sum;
++	ipd.count_before[0] = high_priority_trigger_count;
++	ipd.count_before[1] = low_priority_trigger_count;
++	ipd.callback_cpu[0] = ~0U;
++	ipd.callback_cpu[1] = ~0U;
++	ipd.trigger_ns = 0;
++	ipd.compared_valid = false;
++}
++
++static void ipd_irq_dump(u32 id)
++{
++	struct vmm_host_irq *irq = vmm_host_irq_get(id);
++	const struct vmm_cpumask *affinity;
++	u32 state = 0;
++	u32 levels = 0;
++	u32 pmr = 0;
++	u8 priority = 0;
++	u32 cpu;
++	int state_rc;
++	int priority_rc;
++	int level_rc;
++
++	if (!irq) {
++		vmm_printf("IRQPD irq=%u descriptor_missing=1\n", id);
++		return;
++	}
++	state_rc = vmm_host_irq_get_routed_state(id, &state,
++			VMM_ROUTED_IRQ_STATE_PENDING |
++			VMM_ROUTED_IRQ_STATE_ACTIVE |
++			VMM_ROUTED_IRQ_STATE_MASKED);
++	priority_rc = vmm_host_irq_get_priority(id, &priority);
++	level_rc = vmm_host_irq_priority_level(id, &levels, &pmr);
++	vmm_printf("IRQPD irq=%u hwirq=%u state_rc=%d state=0x%x\n",
++		   id, (u32)irq->hwirq, state_rc, state);
++	vmm_printf("IRQPD irq=%u prio_rc=%d priority=%u level_rc=%d levels=%u pmr=%u\n",
++		   id, priority_rc, (u32)priority, level_rc, levels, pmr);
++	affinity = vmm_host_irq_get_affinity(irq);
++	for (cpu = 0; cpu < CONFIG_CPU_COUNT; cpu++) {
++		u32 count = vmm_host_irq_get_count(irq, cpu);
++		bool allowed = affinity && vmm_cpumask_test_cpu(cpu, affinity);
++
++		if (count || allowed) {
++			vmm_printf("IRQPD irq=%u cpu=%u allowed=%u total_count=%u\n",
++				   id, cpu, (u32)allowed, count);
++		}
++	}
++}
++
++static void ipd_dump(const char *reason)
++{
++	static const char * const names[IPD_OP_COUNT] = {
++		"register", "priority", "unmask", "trigger", "raise", "unregister"
++	};
++	u64 sum_high = high_priority_latency_sum;
++	u64 sum_low = low_priority_latency_sum;
++	u64 count_high = high_priority_trigger_count;
++	u64 count_low = low_priority_trigger_count;
++	u64 end_high = high_priority_end_time;
++	u64 end_low = low_priority_end_time;
++	u32 op;
++
++	if (ipd.dumped) {
++		return;
++	}
++	ipd.dumped = true;
++	vmm_printf("IRQPD FAIL reason=%s case=%u round=%llu cleanup=%u\n",
++		   reason, ipd.phase, IPD_U(ipd.round), (u32)ipd.cleanup);
++	vmm_printf("IRQPD heap run_start=%llu case4_start=%llu first_register=%llu\n",
++		   IPD_U(ipd.heap_start), IPD_U(ipd.heap_case4),
++		   IPD_U(ipd.heap_registered));
++	vmm_printf("IRQPD heap now=%llu config_cpus=%u\n",
++		   IPD_U(vmm_normal_heap_free_size()), (u32)CONFIG_CPU_COUNT);
++	vmm_printf("IRQPD compare valid=%u high=%llu low=%llu\n",
++		   (u32)ipd.compared_valid, IPD_U(ipd.compared[0]),
++		   IPD_U(ipd.compared[1]));
++	vmm_printf("IRQPD high sum_before=%llu sum_now=%llu\n",
++		   IPD_U(ipd.sum_before[0]), IPD_U(sum_high));
++	vmm_printf("IRQPD high count_before=%llu count_now=%llu\n",
++		   IPD_U(ipd.count_before[0]), IPD_U(count_high));
++	vmm_printf("IRQPD low sum_before=%llu sum_now=%llu\n",
++		   IPD_U(ipd.sum_before[1]), IPD_U(sum_low));
++	vmm_printf("IRQPD low count_before=%llu count_now=%llu\n",
++		   IPD_U(ipd.count_before[1]), IPD_U(count_low));
++	vmm_printf("IRQPD times test_start=%llu trigger=%llu\n",
++		   IPD_U(test_start_time), IPD_U(ipd.trigger_ns));
++	vmm_printf("IRQPD times high_end=%llu low_end=%llu\n",
++		   IPD_U(end_high), IPD_U(end_low));
++	vmm_printf("IRQPD callbacks high_cpu=%u low_cpu=%u high_dup=%u low_dup=%u\n",
++		   ipd.callback_cpu[0], ipd.callback_cpu[1],
++		   ipd.duplicate[0], ipd.duplicate[1]);
++	vmm_printf("IRQPD flags high=%u low=%u index=%u order0=%llu order1=%llu\n",
++		   (u32)irq_handled_flags1, (u32)irq_handled_flags2, current_index,
++		   IPD_U(exec_order[0]), IPD_U(exec_order[1]));
++	for (op = 0; op < IPD_OP_COUNT; op++) {
++		struct ipd_api *a = &ipd.api[op];
++
++		vmm_printf("IRQPD api=%s calls=%u errors=%u first_irq=%u first_rc=%d\n",
++			   names[op], a->calls, a->errors, a->first_irq, a->first_rc);
++		vmm_printf("IRQPD api=%s last_irq=%u last_rc=%d\n",
++			   names[op], a->last_irq, a->last_rc);
++	}
++	if (ipd.phase == 4) {
++		ipd_irq_dump((u32)SPI_ID5);
++		ipd_irq_dump((u32)SPI_ID6);
++	}
++}
++
++static void ipd_begin(void)
++{
++	u32 run = ipd.run + 1U;
++
++	memset(&ipd, 0, sizeof(ipd));
++	ipd.run = run;
++	ipd.heap_start = vmm_normal_heap_free_size();
++	ipd.callback_cpu[0] = ~0U;
++	ipd.callback_cpu[1] = ~0U;
++	ipd_checkpoint("begin", 0);
++	vmm_printf("IRQPD layout order=%p index=%p start=%p\n",
++		   (void *)exec_order, (void *)&current_index,
++		   (void *)&test_start_time);
++	vmm_printf("IRQPD layout high_sum=%p low_sum=%p\n",
++		   (void *)&high_priority_latency_sum,
++		   (void *)&low_priority_latency_sum);
++	vmm_printf("IRQPD layout high_count=%p low_count=%p\n",
++		   (void *)&high_priority_trigger_count,
++		   (void *)&low_priority_trigger_count);
++	vmm_printf("IRQPD carry high_sum=%llu high_count=%llu\n",
++		   IPD_U(high_priority_latency_sum), IPD_U(high_priority_trigger_count));
++	vmm_printf("IRQPD carry low_sum=%llu low_count=%llu\n",
++		   IPD_U(low_priority_latency_sum), IPD_U(low_priority_trigger_count));
++}
++
+ /* Started by AICoder, pid:rc245x3ef835113142640a21f017772377c543e7 */
+ static vmm_irq_return_t test_handler1(int irq, void *data) {
+   vmm_host_irq_mask((u32)irq);
+@@ -29,6 +243,7 @@
+   vmm_printf("irq:%d handled.\n",irq);
+   vmm_printf("***************************\n");
+   irq_handled_flags1 = true;
++  ipd_order_note(1U);
+   exec_order[current_index++] = HIGH_PRIO;
+   return 0;
+ }
+@@ -41,6 +256,7 @@
+   vmm_printf("irq:%d handled.\n",irq);
+   vmm_printf("***************************\n");
+   irq_handled_flags2 = true;
++  ipd_order_note(2U);
+   exec_order[current_index++] = LOW_PRIO;
+   return 0;
+ }
+@@ -49,10 +265,16 @@
+ static int test_irq_priority_case1() {
+   vmm_printf("TEST1: irq %u priority higher than irq %u.\n",(u32)SPI_ID1,(u32)SPI_ID2);
+   // 注册中断处理回调函数
+-  vmm_host_irq_register((u32)SPI_ID1, "test_irq_1", test_handler1, NULL);
+-  vmm_host_irq_register((u32)SPI_ID2, "test_irq_2", test_handler2, NULL);
++  IPD_CALL(IPD_REGISTER, (u32)SPI_ID1,
++           vmm_host_irq_register((u32)SPI_ID1, "test_irq_1", test_handler1, NULL));
++  IPD_CALL(IPD_REGISTER, (u32)SPI_ID2,
++           vmm_host_irq_register((u32)SPI_ID2, "test_irq_2", test_handler2, NULL));
+   // 设置中断1的优先级更高
+-  if(vmm_host_irq_set_priority((u32)SPI_ID1,(u8)0)||vmm_host_irq_set_priority((u32)SPI_ID2,(u8)1)){
++  if (IPD_CALL(IPD_PRIORITY, (u32)SPI_ID1,
++               vmm_host_irq_set_priority((u32)SPI_ID1,(u8)0)) ||
++      IPD_CALL(IPD_PRIORITY, (u32)SPI_ID2,
++               vmm_host_irq_set_priority((u32)SPI_ID2,(u8)1))) {
++    ipd_dump("case1_priority");
+     vmm_printf("vmm_host_irq_set_priority error!\n");
+     return VMM_EFAIL;
+   }
+@@ -60,11 +282,12 @@
+   irq_handled_flags1 = false;
+   irq_handled_flags2 = false;
+   current_index = 0U;
+-  vmm_host_irq_unmask((u32)SPI_ID1);
+-  vmm_host_irq_unmask((u32)SPI_ID2);
++  IPD_CALL(IPD_UNMASK, (u32)SPI_ID1, vmm_host_irq_unmask((u32)SPI_ID1));
++  IPD_CALL(IPD_UNMASK, (u32)SPI_ID2, vmm_host_irq_unmask((u32)SPI_ID2));
+   // 同时触发两个中断
+-  if(vmm_host_irq_trigger_two((u32)SPI_ID1))
+-  {
++  if(IPD_CALL(IPD_TRIGGER, (u32)SPI_ID1, vmm_host_irq_trigger_two((u32)SPI_ID1)))
++  {
++    ipd_dump("case1_trigger");
+     vmm_printf("vmm_host_irq_trigger_two error!\n");
+     return VMM_EFAIL;
+   }
+@@ -74,6 +297,7 @@
+   while(!irq_handled_flags1||!irq_handled_flags2){
+     if(vmm_timer_timestamp() - start_time > timeout)
+     {
++      ipd_dump("case1_timeout");
+       vmm_printf("irq handle timeout!\n");
+       return VMM_EFAIL;
+     }
+@@ -81,6 +305,7 @@
+   }
+   if(exec_order[0] != HIGH_PRIO || exec_order[1] != LOW_PRIO)
+   {
++    ipd_dump("case1_order");
+     return VMM_EFAIL;
+   }
+   vmm_printf("TEST1 exited.\n\n");
+@@ -91,21 +316,28 @@
+ static int test_irq_priority_case2() {
+   vmm_printf("TEST2: irq %u priority higher than irq %u.\n",(u32)SPI_ID4,(u32)SPI_ID3);
+   // 注册中断处理回调函数
+-  vmm_host_irq_register((u32)SPI_ID3, "test_irq_3", test_handler1, NULL);
+-  vmm_host_irq_register((u32)SPI_ID4, "test_irq_4", test_handler2, NULL);
++  IPD_CALL(IPD_REGISTER, (u32)SPI_ID3,
++           vmm_host_irq_register((u32)SPI_ID3, "test_irq_3", test_handler1, NULL));
++  IPD_CALL(IPD_REGISTER, (u32)SPI_ID4,
++           vmm_host_irq_register((u32)SPI_ID4, "test_irq_4", test_handler2, NULL));
+   // 设置中断4的优先级更高
+-  if(vmm_host_irq_set_priority((u32)SPI_ID4,(u8)0)||vmm_host_irq_set_priority((u32)SPI_ID3,(u8)1)){
++  if (IPD_CALL(IPD_PRIORITY, (u32)SPI_ID4,
++               vmm_host_irq_set_priority((u32)SPI_ID4,(u8)0)) ||
++      IPD_CALL(IPD_PRIORITY, (u32)SPI_ID3,
++               vmm_host_irq_set_priority((u32)SPI_ID3,(u8)1))) {
++    ipd_dump("case2_priority");
+     vmm_printf("vmm_host_irq_set_priority error!\n");
+     return VMM_EFAIL;
+   }
+   // 使能中断
+   irq_handled_flags1 = false;
+   irq_handled_flags2 = false;
+-  vmm_host_irq_unmask((u32)SPI_ID3);
+-  vmm_host_irq_unmask((u32)SPI_ID4);
++  IPD_CALL(IPD_UNMASK, (u32)SPI_ID3, vmm_host_irq_unmask((u32)SPI_ID3));
++  IPD_CALL(IPD_UNMASK, (u32)SPI_ID4, vmm_host_irq_unmask((u32)SPI_ID4));
+   // 同时触发两个中断
+-  if(vmm_host_irq_trigger_two((u32)SPI_ID3))
+-  {
++  if(IPD_CALL(IPD_TRIGGER, (u32)SPI_ID3, vmm_host_irq_trigger_two((u32)SPI_ID3)))
++  {
++    ipd_dump("case2_trigger");
+     vmm_printf("vmm_host_irq_trigger_two error!\n");
+     return VMM_EFAIL;
+   }
+@@ -115,6 +347,7 @@
+   while(!irq_handled_flags1||!irq_handled_flags2){
+     if(vmm_timer_timestamp() - start_time > timeout)
+     {
++      ipd_dump("case2_timeout");
+       vmm_printf("irq handle timeout!\n");
+       return VMM_EFAIL;
+     }
+@@ -129,29 +362,35 @@
+ static int test_irq_priority_case3() {
+   vmm_printf("TEST3: irq %u priority equal to irq %u.\n",SGI_ID1,SGI_ID2);
+   // 注册中断处理回调函数
+-  vmm_host_irq_register(SGI_ID1, "test_irq_5", test_handler1, NULL);
+-  vmm_host_irq_register(SGI_ID2, "test_irq_6", test_handler2, NULL);
++  IPD_CALL(IPD_REGISTER, SGI_ID1, vmm_host_irq_register(SGI_ID1, "test_irq_5", test_handler1, NULL));
++  IPD_CALL(IPD_REGISTER, SGI_ID2, vmm_host_irq_register(SGI_ID2, "test_irq_6", test_handler2, NULL));
+   // 设置相同中断优先级
+-  if(vmm_host_irq_set_priority(SGI_ID1,(u8)0)||vmm_host_irq_set_priority(SGI_ID2,(u8)0)){
++  if (IPD_CALL(IPD_PRIORITY, SGI_ID1,
++               vmm_host_irq_set_priority(SGI_ID1,(u8)0)) ||
++      IPD_CALL(IPD_PRIORITY, SGI_ID2,
++               vmm_host_irq_set_priority(SGI_ID2,(u8)0))) {
++    ipd_dump("case3_priority");
+     vmm_printf("vmm_host_irq_set_priority error!\n");
+     return VMM_EFAIL;
+   }
+   // 使能中断
+   irq_handled_flags1 = false;
+   irq_handled_flags2 = false;
+-  vmm_host_irq_unmask(SGI_ID1);
+-  vmm_host_irq_unmask(SGI_ID2);
++  IPD_CALL(IPD_UNMASK, SGI_ID1, vmm_host_irq_unmask(SGI_ID1));
++  IPD_CALL(IPD_UNMASK, SGI_ID2, vmm_host_irq_unmask(SGI_ID2));
+   vmm_printf("Trigger irq %u first, then irq %u\n",SGI_ID2,SGI_ID1);
+   // vmm_host_irq_raise 只能触发软中断SGI: 0~15的中断号
+   // 先触发中断6
+-  if(vmm_host_irq_raise(SGI_ID2, vmm_cpumask_of(vmm_smp_processor_id())))
+-  {
++  if(IPD_CALL(IPD_RAISE, SGI_ID2, vmm_host_irq_raise(SGI_ID2, vmm_cpumask_of(vmm_smp_processor_id()))))
++  {
++    ipd_dump("case3_raise");
+     vmm_printf("vmm_host_irq_raise error!\n");
+     return VMM_EFAIL;
+   }
+   // 再触发中断5
+-  if(vmm_host_irq_raise(SGI_ID1, vmm_cpumask_of(vmm_smp_processor_id())))
+-  {
++  if(IPD_CALL(IPD_RAISE, SGI_ID1, vmm_host_irq_raise(SGI_ID1, vmm_cpumask_of(vmm_smp_processor_id()))))
++  {
++    ipd_dump("case3_raise");
+     vmm_printf("vmm_host_irq_raise error!\n");
+     return VMM_EFAIL;
+   }
+@@ -161,6 +400,7 @@
+   while(!irq_handled_flags1||!irq_handled_flags2){
+     if(vmm_timer_timestamp() - start_time > timeout)
+     {
++      ipd_dump("case3_timeout");
+       vmm_printf("irq handle timeout!\n");
+       return VMM_EFAIL;
+     }
+@@ -178,6 +418,10 @@
+   u64 latency = high_priority_end_time - test_start_time;
+   high_priority_latency_sum += latency;
+   high_priority_trigger_count++;
++  ipd.callback_cpu[0] = vmm_smp_processor_id();
++  if (irq_handled_flags1) {
++    ipd.duplicate[0]++;
++  }
+   vmm_host_irq_mask((u32)irq);
+   if(irq_handled_flags1)
+   {
+@@ -191,6 +435,10 @@
+   u64 latency = low_priority_end_time - test_start_time;
+   low_priority_latency_sum += latency;
+   low_priority_trigger_count++;
++  ipd.callback_cpu[1] = vmm_smp_processor_id();
++  if (irq_handled_flags2) {
++    ipd.duplicate[1]++;
++  }
+   vmm_host_irq_mask((u32)irq);
+   if(irq_handled_flags2)
+   {
+@@ -201,22 +449,34 @@
+ }
+ /* Started by AICoder, pid:fa668na51d9bfe21468d0ac190c7c74fdab009a5 */
+ static int test_irq_high_freq(){
++  ipd_round_begin();
+   // 注册中断处理回调函数
+-  vmm_host_irq_register((u32)SPI_ID5, "test_irq_7", &test_handler3, NULL);
+-  vmm_host_irq_register((u32)SPI_ID6, "test_irq_8", &test_handler4, NULL);
++  IPD_CALL(IPD_REGISTER, (u32)SPI_ID5,
++           vmm_host_irq_register((u32)SPI_ID5, "test_irq_7", &test_handler3, NULL));
++  IPD_CALL(IPD_REGISTER, (u32)SPI_ID6,
++           vmm_host_irq_register((u32)SPI_ID6, "test_irq_8", &test_handler4, NULL));
++  if (ipd.round == 1) {
++    ipd.heap_registered = vmm_normal_heap_free_size();
++  }
+   // 设置中断7的优先级更高
+-  if(vmm_host_irq_set_priority((u32)SPI_ID5,(u8)0)||vmm_host_irq_set_priority((u32)SPI_ID6,(u8)1)){
++  if (IPD_CALL(IPD_PRIORITY, (u32)SPI_ID5,
++               vmm_host_irq_set_priority((u32)SPI_ID5,(u8)0)) ||
++      IPD_CALL(IPD_PRIORITY, (u32)SPI_ID6,
++               vmm_host_irq_set_priority((u32)SPI_ID6,(u8)1))) {
++    ipd_dump("hf_priority");
+     vmm_printf("vmm_host_irq_set_priority error!\n");
+     return VMM_EFAIL;
+   }
+   // 使能中断
+   irq_handled_flags1 = false;
+   irq_handled_flags2 = false;
+-  vmm_host_irq_unmask((u32)SPI_ID5);
+-  vmm_host_irq_unmask((u32)SPI_ID6);
++  IPD_CALL(IPD_UNMASK, (u32)SPI_ID5, vmm_host_irq_unmask((u32)SPI_ID5));
++  IPD_CALL(IPD_UNMASK, (u32)SPI_ID6, vmm_host_irq_unmask((u32)SPI_ID6));
+   // 同时触发中断
+-  if(vmm_host_irq_trigger_two((u32)SPI_ID5))
+-  {
++  ipd.trigger_ns = vmm_timer_timestamp();
++  if(IPD_CALL(IPD_TRIGGER, (u32)SPI_ID5, vmm_host_irq_trigger_two((u32)SPI_ID5)))
++  {
++    ipd_dump("hf_trigger");
+     vmm_printf("vmm_host_irq_trigger_two error!\n");
+     return VMM_EFAIL;
+   }
+@@ -226,6 +486,7 @@
+   while(!irq_handled_flags1||!irq_handled_flags2){
+     if(vmm_timer_timestamp() - start_time > timeout)
+     {
++      ipd_dump("hf_timeout");
+       vmm_printf("irq handle timeout!\n");
+       return VMM_EFAIL;
+     }
+@@ -235,7 +496,11 @@
+   /* Started by AICoder, pid:a91d679847d8439a86b55bc52d24de62 */
+   u64 avg_low_latency = low_priority_latency_sum / low_priority_trigger_count;
+   /* Ended by AICoder, pid:a91d679847d8439a86b55bc52d24de62 */
++  ipd.compared[0] = avg_high_latency;
++  ipd.compared[1] = avg_low_latency;
++  ipd.compared_valid = true;
+   if(avg_high_latency > avg_low_latency) {
++    ipd_dump("hf_average_order");
+     return VMM_EFAIL;
+   }
+   return 0;
+@@ -243,6 +508,11 @@
+ /* Ended by AICoder, pid:fa668na51d9bfe21468d0ac190c7c74fdab009a5 */
+ // 高频触发中断测试
+ static int test_irq_priority_case4(){
++  ipd.heap_case4 = vmm_normal_heap_free_size();
++  vmm_printf("IRQPD case4_carry high_sum=%llu high_count=%llu\n",
++             IPD_U(high_priority_latency_sum), IPD_U(high_priority_trigger_count));
++  vmm_printf("IRQPD case4_carry low_sum=%llu low_count=%llu\n",
++             IPD_U(low_priority_latency_sum), IPD_U(low_priority_trigger_count));
+   vmm_printf("TEST4: Trigger Irq in High Freq.\n\n");
+   u64 one_sec = (u64)(1*1000*1000*1000);
+   test_start_time = vmm_timer_timestamp(); // 单位:ns
+@@ -283,40 +553,76 @@
+                                          struct vmm_chardev *cdev,
+                                          u32 test_hcpu) {
+   int irq_select_rc;
++  int case_rc;
++
++  ipd_begin();
+   irq_select_rc = test_irq_select_spis(cdev);
+   if (irq_select_rc) {
++    ipd_checkpoint("select_failed", irq_select_rc);
+     return irq_select_rc;
+   }
+-  if(test_irq_priority_case1())
+-  {
+-    return VMM_EFAIL;
+-  }
+-  if(test_irq_priority_case2())
+-  {
+-    return VMM_EFAIL;
+-  }
+-  if(test_irq_priority_case3())
+-  {
+-    return VMM_EFAIL;
+-  }
+-  if(test_irq_priority_case4())
+-  {
+-    return VMM_EFAIL;
+-  }
+-  if(test_irq_priority_case5(cdev))
+-  {
++  ipd.phase = 1U;
++  ipd_checkpoint("case_begin", 0);
++  case_rc = test_irq_priority_case1();
++  ipd_checkpoint("case_end", case_rc);
++  if (case_rc) {
++    ipd_dump("case_return");
++    vmm_printf("IRQPD run_return=-1 cleanup_skipped=1 case_rc=%d\n", case_rc);
++    return VMM_EFAIL;
++  }
++  ipd.phase = 2U;
++  ipd_checkpoint("case_begin", 0);
++  case_rc = test_irq_priority_case2();
++  ipd_checkpoint("case_end", case_rc);
++  if (case_rc) {
++    ipd_dump("case_return");
++    vmm_printf("IRQPD run_return=-1 cleanup_skipped=1 case_rc=%d\n", case_rc);
++    return VMM_EFAIL;
++  }
++  ipd.phase = 3U;
++  ipd_checkpoint("case_begin", 0);
++  case_rc = test_irq_priority_case3();
++  ipd_checkpoint("case_end", case_rc);
++  if (case_rc) {
++    ipd_dump("case_return");
++    vmm_printf("IRQPD run_return=-1 cleanup_skipped=1 case_rc=%d\n", case_rc);
++    return VMM_EFAIL;
++  }
++  ipd.phase = 4U;
++  ipd_checkpoint("case_begin", 0);
++  case_rc = test_irq_priority_case4();
++  ipd_checkpoint("case_end", case_rc);
++  if (case_rc) {
++    ipd_dump("case_return");
++    vmm_printf("IRQPD run_return=-1 cleanup_skipped=1 case_rc=%d\n", case_rc);
++    return VMM_EFAIL;
++  }
++  ipd.phase = 5U;
++  ipd_checkpoint("case_begin", 0);
++  case_rc = test_irq_priority_case5(cdev);
++  ipd_checkpoint("case_end", case_rc);
++  if (case_rc) {
++    ipd_dump("case_return");
++    vmm_printf("IRQPD run_return=-1 cleanup_skipped=1 case_rc=%d\n", case_rc);
+     return VMM_EFAIL;
+   }
+   irq_handled_flags1 = true;
+   irq_handled_flags2 = true;
+-  vmm_host_irq_unregister((u32)SPI_ID1, NULL);
+-  vmm_host_irq_unregister((u32)SPI_ID2, NULL);
+-  vmm_host_irq_unregister((u32)SPI_ID3, NULL);
+-  vmm_host_irq_unregister((u32)SPI_ID4, NULL);
+-  vmm_host_irq_unregister(SGI_ID1, NULL);
+-  vmm_host_irq_unregister(SGI_ID2, NULL);
+-  vmm_host_irq_unregister((u32)SPI_ID5, NULL);
+-  vmm_host_irq_unregister((u32)SPI_ID6, NULL);
++  ipd.cleanup = true;
++  ipd_checkpoint("cleanup_begin", 0);
++  IPD_CALL(IPD_UNREGISTER, (u32)SPI_ID1, vmm_host_irq_unregister((u32)SPI_ID1, NULL));
++  IPD_CALL(IPD_UNREGISTER, (u32)SPI_ID2, vmm_host_irq_unregister((u32)SPI_ID2, NULL));
++  IPD_CALL(IPD_UNREGISTER, (u32)SPI_ID3, vmm_host_irq_unregister((u32)SPI_ID3, NULL));
++  IPD_CALL(IPD_UNREGISTER, (u32)SPI_ID4, vmm_host_irq_unregister((u32)SPI_ID4, NULL));
++  IPD_CALL(IPD_UNREGISTER, SGI_ID1, vmm_host_irq_unregister(SGI_ID1, NULL));
++  IPD_CALL(IPD_UNREGISTER, SGI_ID2, vmm_host_irq_unregister(SGI_ID2, NULL));
++  IPD_CALL(IPD_UNREGISTER, (u32)SPI_ID5, vmm_host_irq_unregister((u32)SPI_ID5, NULL));
++  IPD_CALL(IPD_UNREGISTER, (u32)SPI_ID6, vmm_host_irq_unregister((u32)SPI_ID6, NULL));
++  ipd_checkpoint("cleanup_end", 0);
++  if (ipd.api[IPD_UNREGISTER].errors) {
++    ipd_dump("cleanup_api_error_ignored");
++  }
++  vmm_printf("IRQPD run_return=0 rounds=%llu\n", IPD_U(ipd.round));
+   return 0;
+ }
+ static struct wboxtest test_irq_priority = {
