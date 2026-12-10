@@ -1,0 +1,492 @@
+--- a/commands/cmd_devtree.c
++++ b/commands/cmd_devtree.c
+@@ -26,18 +26,18 @@
+         vmm_cprintf(cdev, "   devtree node show <node_path>\n");
+         vmm_cprintf(cdev, "   devtree node dump <node_path>\n");
+         vmm_cprintf(cdev, "   devtree node add  <node_path> <node_name>\n");
+-#if 0
+         vmm_cprintf(cdev, "   devtree node copy <node_path> <node_name> "
+                                                 "<src_node_path>\n");
+-#endif
+         vmm_cprintf(cdev, "   devtree node del  <node_path>\n");
+         vmm_cprintf(cdev, "Note:\n");
+         vmm_cprintf(cdev, "   <node_path> = unix like path of node "
+                           "(e.g. / or /host/cpus or /guests/guest0)\n");
+-        vmm_cprintf(cdev, "   <attr_type> = unknown|string|bytes|"
++        vmm_cprintf(cdev, "   <attr_type> = string|bytes|"
+                                            "uint32|uint64|"
+                                            "physaddr|physsize|"
+                                            "virtaddr|virtsize\n");
++        vmm_cprintf(cdev, "   numeric values: unsigned decimal, 0x/0X hex, "
++                          "or leading-zero octal\n");
+ }
+ static void cmd_devtree_print_attribute(struct vmm_chardev *cdev,
+                                         struct vmm_devtree_attr *attr,
+@@ -148,19 +148,18 @@
+         return VMM_OK;
+ }
+ 
+-/* Match the existing base-0 conversion without truncation or overflow. */
+-static int cmd_devtree_parse_cpu_id(const char *text, u32 *cpu)
++/* Parse the entire unsigned token without overflow or silent narrowing. */
++static int cmd_devtree_parse_uint(const char *text, u64 limit, u64 *value)
+ {
+         const char *p = text;
+-        u32 value = 0;
++        u64 result = 0;
+         u32 base = 10;
+         u32 digit;
+-        u32 limit = (u32)CONFIG_CPU_COUNT - 1;
+-
+-        if (!p || !*p || !cpu) {
++
++        if (!p || !*p || !value) {
+                 return VMM_EINVALID;
+         }
+-        if (p[0] == '0' && p[1] == 'x') {
++        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+                 base = 16;
+                 p += 2;
+         } else if (p[0] == '0' && p[1] != '\0') {
+@@ -181,225 +180,192 @@
+                         return VMM_EINVALID;
+                 }
+                 if (digit >= base || digit > limit ||
+-                    value > (limit - digit) / base) {
++                    result > (limit - digit) / base) {
+                         return VMM_EINVALID;
+                 }
+-                value = value * base + digit;
+-        }
+-        *cpu = value;
+-        return VMM_OK;
+-}
+-
+-static int cmd_devtree_validate_vcpu_affinity(struct vmm_chardev *cdev,
+-                                struct vmm_devtree_node *node,
+-                                const char *name, const char *type,
+-                                int valc, char **valv)
+-{
+-        int i;
+-        u32 cpu;
+-        bool is_vcpu;
++                result = result * base + digit;
++        }
++        *value = result;
++        return VMM_OK;
++}
++
++static bool cmd_devtree_is_vcpu_affinity(struct vmm_devtree_node *node,
++                                        const char *name)
++{
+         struct vmm_devtree_attr *attr;
+ 
+         if (strcmp(name, VMM_DEVTREE_VCPU_AFFINITY_ATTR_NAME)) {
+-                return VMM_OK;
+-        }
+-        /* Also cover vCPU nodes whose device_type is not yet populated. */
+-        is_vcpu = node->parent &&
+-                !strcmp(node->parent->name, VMM_DEVTREE_VCPUS_NODE_NAME);
++                return FALSE;
++        }
++        /* Cover normal vCPU nodes even before device_type is populated. */
++        if (node->parent &&
++            !strcmp(node->parent->name, VMM_DEVTREE_VCPUS_NODE_NAME)) {
++                return TRUE;
++        }
+         attr = vmm_devtree_getattr(node, VMM_DEVTREE_DEVICE_TYPE_ATTR_NAME);
+-        if (attr && attr->value &&
+-            attr->len == sizeof(VMM_DEVTREE_DEVICE_TYPE_VAL_VCPU) &&
+-            !memcmp(attr->value, VMM_DEVTREE_DEVICE_TYPE_VAL_VCPU,
+-                    sizeof(VMM_DEVTREE_DEVICE_TYPE_VAL_VCPU))) {
+-                is_vcpu = TRUE;
+-        }
+-        if (!is_vcpu) {
+-                return VMM_OK;
+-        }
+-        if (strcmp(type, "uint32") || valc < 1) {
+-                vmm_cprintf(cdev, "Error: vCPU affinity requires a non-empty "
+-                                  "uint32 host CPU list\n");
+-                return VMM_EINVALID;
+-        }
+-        for (i = 0; i < valc; i++) {
+-                if (cmd_devtree_parse_cpu_id(valv[i], &cpu)) {
+-                        vmm_cprintf(cdev, "Error: invalid host CPU '%s' "
+-                                          "(expected ID < %u)\n",
+-                                          valv[i], (u32)CONFIG_CPU_COUNT);
+-                        return VMM_EINVALID;
+-                }
+-                /* The range check must precede this cpumask lookup. */
+-                if (!vmm_cpu_online(cpu)) {
+-                        vmm_cprintf(cdev, "Error: host CPU%u is not online\n",
+-                                          cpu);
+-                        return VMM_EINVALID;
+-                }
+-        }
+-        return VMM_OK;
+-}
+-
++        return attr && attr->value &&
++                attr->len == sizeof(VMM_DEVTREE_DEVICE_TYPE_VAL_VCPU) &&
++                !memcmp(attr->value, VMM_DEVTREE_DEVICE_TYPE_VAL_VCPU,
++                        sizeof(VMM_DEVTREE_DEVICE_TYPE_VAL_VCPU));
++}
+ 
+ static int cmd_devtree_attr_set(struct vmm_chardev *cdev,
+                                 char *path, char *name,
+                                 char *type, int valc, char **valv)
+ {
+         int i, rc = VMM_OK;
+-        u32 val_type, val_len = 0;
++        u32 val_type, val_len = 0, val_size = 0;
++        u32 max_len = (u32)-1;
++        u64 val_max = 0, parsed;
++        size_t len;
++        bool check_affinity;
+         void *val = NULL;
+-        struct vmm_devtree_node *node = vmm_devtree_getnode(path);
+-        if (!node) {
+-                vmm_cprintf(cdev, "Error: Unable to find node at %s\n", path);
+-                return VMM_EFAIL;
+-        }
+-        rc = cmd_devtree_validate_vcpu_affinity(cdev, node, name, type,
+-                                               valc, valv);
+-        if (rc) {
+-                vmm_devtree_dref_node(node);
+-                return rc;
+-        }
+-        if (!strcmp(type, "unknown")) {
+-                val = NULL;
+-                val_len = 0;
+-                val_type = VMM_DEVTREE_MAX_ATTRTYPE;
+-        } else if (!strcmp(type, "string")) {
++        struct vmm_devtree_node *node;
++
++        if (valc < 1 || !valv) {
++                return VMM_EINVALID;
++        }
++        node = vmm_devtree_getnode(path);
++        if (!node) {
++                vmm_cprintf(cdev, "Error: Unable to find node at %s\n", path);
++                return VMM_EFAIL;
++        }
++        if (!strcmp(type, "string")) {
++                val_type = VMM_DEVTREE_ATTRTYPE_STRING;
++        } else if (!strcmp(type, "bytes")) {
++                val_type = VMM_DEVTREE_ATTRTYPE_BYTEARRAY;
++                val_size = sizeof(u8);
++                val_max = (u8)-1;
++        } else if (!strcmp(type, "uint32")) {
++                val_type = VMM_DEVTREE_ATTRTYPE_UINT32;
++                val_size = sizeof(u32);
++                val_max = (u32)-1;
++        } else if (!strcmp(type, "uint64")) {
++                val_type = VMM_DEVTREE_ATTRTYPE_UINT64;
++                val_size = sizeof(u64);
++                val_max = (u64)-1;
++        } else if (!strcmp(type, "physaddr")) {
++                val_type = VMM_DEVTREE_ATTRTYPE_PHYSADDR;
++                val_size = sizeof(physical_addr_t);
++                val_max = (physical_addr_t)-1;
++        } else if (!strcmp(type, "physsize")) {
++                val_type = VMM_DEVTREE_ATTRTYPE_PHYSSIZE;
++                val_size = sizeof(physical_size_t);
++                val_max = (physical_size_t)-1;
++        } else if (!strcmp(type, "virtaddr")) {
++                val_type = VMM_DEVTREE_ATTRTYPE_VIRTADDR;
++                val_size = sizeof(virtual_addr_t);
++                val_max = (virtual_addr_t)-1;
++        } else if (!strcmp(type, "virtsize")) {
++                val_type = VMM_DEVTREE_ATTRTYPE_VIRTSIZE;
++                val_size = sizeof(virtual_size_t);
++                val_max = (virtual_size_t)-1;
++        } else {
++                vmm_cprintf(cdev, "Error: Invalid attribute type %s\n", type);
++                rc = VMM_EINVALID;
++                goto done;
++        }
++
++        check_affinity = cmd_devtree_is_vcpu_affinity(node, name);
++        if (check_affinity && val_type != VMM_DEVTREE_ATTRTYPE_UINT32) {
++                vmm_cprintf(cdev, "Error: vCPU affinity requires a non-empty "
++                                  "uint32 host CPU list\n");
++                rc = VMM_EINVALID;
++                goto done;
++        }
++
++        if (val_type == VMM_DEVTREE_ATTRTYPE_STRING) {
+                 for (i = 0; i < valc; i++) {
+-                        val_len += strlen(valv[i]);
+-                        val_len += 1;
++                        len = strlen(valv[i]);
++                        if (len >= max_len ||
++                            val_len > max_len - (u32)len - 1) {
++                                vmm_cprintf(cdev, "Error: Attribute value is too large\n");
++                                rc = VMM_EINVALID;
++                                goto done;
++                        }
++                        val_len += (u32)len + 1;
+                 }
+                 val = vmm_zalloc(val_len);
++                if (!val) {
++                        rc = VMM_ENOMEM;
++                        goto done;
++                }
+                 strcat(val, valv[0]);
+                 for (i = 1; i < valc; i++) {
+                         strcat(val, " ");
+                         strcat(val, valv[i]);
+                 }
+-                val_len = strlen(val) + 1;
+-                val_type = VMM_DEVTREE_ATTRTYPE_STRING;
+-        } else if (!strcmp(type, "bytes")) {
+-                val_len = valc * sizeof(u8);
++        } else {
++                if (!val_size || (u32)valc > max_len / val_size) {
++                        vmm_cprintf(cdev, "Error: Attribute value is too large\n");
++                        rc = VMM_EINVALID;
++                        goto done;
++                }
++                val_len = (u32)valc * val_size;
+                 val = vmm_malloc(val_len);
++                if (!val) {
++                        rc = VMM_ENOMEM;
++                        goto done;
++                }
+                 for (i = 0; i < valc; i++) {
+-                        if(is_decimal_string(valv[i]) || is_hex_string(valv[i]))  {
+-                                ((u8 *)val)[i] = strtoul(valv[i], NULL, 0);
+-                        }
+-                        else{
+-                                vmm_cprintf(cdev, "Error: value(%s) is not attribute type %s\n",
+-                                                        valv[i], type);
+-                                rc = VMM_EFAIL;
++                        rc = cmd_devtree_parse_uint(valv[i], val_max, &parsed);
++                        if (rc) {
++                                vmm_cprintf(cdev, "Error: Invalid or out-of-range "
++                                                  "%s value '%s'\n", type, valv[i]);
+                                 goto done;
+                         }
+-                }
+-                val_type = VMM_DEVTREE_ATTRTYPE_BYTEARRAY;
+-        } else if (!strcmp(type, "uint32")) {
+-                val_len = valc * sizeof(u32);
+-                val = vmm_malloc(val_len);
+-                for (i = 0; i < valc; i++) {
+-                        if(is_decimal_string(valv[i]) || is_hex_string(valv[i]))  {
+-                                ((u32 *)val)[i] = strtoul(valv[i], NULL, 0);
+-                        }
+-                        else{
+-                                vmm_cprintf(cdev, "Error: value(%s) is not attribute type %s\n",
+-                                                        valv[i], type);
+-                                rc = VMM_EFAIL;
++                        if (check_affinity) {
++                                /* Check the bound before accessing a CPU bitmap. */
++                                if (parsed >= (u64)CONFIG_CPU_COUNT) {
++                                        vmm_cprintf(cdev, "Error: Host CPU '%s' "
++                                                          "is out of range\n", valv[i]);
++                                        rc = VMM_EINVALID;
++                                        goto done;
++                                }
++                                if (!vmm_cpu_online((u32)parsed)) {
++                                        vmm_cprintf(cdev, "Error: Host CPU%u is not online\n",
++                                                          (u32)parsed);
++                                        rc = VMM_EINVALID;
++                                        goto done;
++                                }
++                        }
++                        switch (val_type) {
++                        case VMM_DEVTREE_ATTRTYPE_BYTEARRAY:
++                                ((u8 *)val)[i] = (u8)parsed;
++                                break;
++                        case VMM_DEVTREE_ATTRTYPE_UINT32:
++                                ((u32 *)val)[i] = (u32)parsed;
++                                break;
++                        case VMM_DEVTREE_ATTRTYPE_UINT64:
++                                ((u64 *)val)[i] = parsed;
++                                break;
++                        case VMM_DEVTREE_ATTRTYPE_PHYSADDR:
++                                ((physical_addr_t *)val)[i] = (physical_addr_t)parsed;
++                                break;
++                        case VMM_DEVTREE_ATTRTYPE_PHYSSIZE:
++                                ((physical_size_t *)val)[i] = (physical_size_t)parsed;
++                                break;
++                        case VMM_DEVTREE_ATTRTYPE_VIRTADDR:
++                                ((virtual_addr_t *)val)[i] = (virtual_addr_t)parsed;
++                                break;
++                        case VMM_DEVTREE_ATTRTYPE_VIRTSIZE:
++                                ((virtual_size_t *)val)[i] = (virtual_size_t)parsed;
++                                break;
++                        default:
++                                rc = VMM_EINVALID;
+                                 goto done;
+                         }
+                 }
+-                val_type = VMM_DEVTREE_ATTRTYPE_UINT32;
+-        } else if (!strcmp(type, "uint64")) {
+-                val_len = valc * sizeof(u64);
+-                val = vmm_malloc(val_len);
+-                for (i = 0; i < valc; i++) {
+-                        if(is_decimal_string(valv[i]) || is_hex_string(valv[i]))  {
+-                                ((u64 *)val)[i] = strtoull(valv[i], NULL, 0);
+-                        }
+-                        else{
+-                                vmm_cprintf(cdev, "Error: value(%s) is not attribute type %s\n",
+-                                                        valv[i], type);
+-                                rc = VMM_EFAIL;
+-                                goto done;
+-                        }
+-                }
+-                val_type = VMM_DEVTREE_ATTRTYPE_UINT64;
+-        } else if (!strcmp(type, "physaddr")) {
+-                val_len = valc * sizeof(physical_addr_t);
+-                val = vmm_malloc(val_len);
+-                for (i = 0; i < valc; i++) {
+-                        if(is_decimal_string(valv[i]) || is_hex_string(valv[i]))  {
+-                                ((physical_addr_t *)val)[i] = 
+-                                (physical_addr_t)strtoull(valv[i], NULL, 0);
+-                        }
+-                        else{
+-                                vmm_cprintf(cdev, "Error: value(%s) is not attribute type %s\n",
+-                                                        valv[i], type);
+-                                rc = VMM_EFAIL;
+-                                goto done;
+-                        }
+-                }
+-                val_type = VMM_DEVTREE_ATTRTYPE_PHYSADDR;
+-        } else if (!strcmp(type, "physsize")) {
+-                val_len = valc * sizeof(physical_size_t);
+-                val = vmm_malloc(val_len);
+-                for (i = 0; i < valc; i++) {
+-                        if(is_decimal_string(valv[i]) || is_hex_string(valv[i]))  {
+-                                ((physical_size_t *)val)[i] = 
+-                                (physical_size_t)strtoull(valv[i], NULL, 0);
+-                        }
+-                        else{
+-                                vmm_cprintf(cdev, "Error: value(%s) is not attribute type %s\n",
+-                                                        valv[i], type);
+-                                rc = VMM_EFAIL;
+-                                goto done;
+-                        }
+-                }
+-                val_type = VMM_DEVTREE_ATTRTYPE_PHYSSIZE;
+-        } else if (!strcmp(type, "virtaddr")) {
+-                val_len = valc * sizeof(virtual_addr_t);
+-                val = vmm_malloc(val_len);
+-                for (i = 0; i < valc; i++) {
+-                        if(is_decimal_string(valv[i]) || is_hex_string(valv[i]))  {
+-                                ((virtual_addr_t *)val)[i] = 
+-                                (virtual_addr_t)strtoull(valv[i], NULL, 0);
+-                        }
+-                        else{
+-                                vmm_cprintf(cdev, "Error: value(%s) is not attribute type %s\n",
+-                                                        valv[i], type);
+-                                rc = VMM_EFAIL;
+-                                goto done;
+-                        }
+-                }
+-                val_type = VMM_DEVTREE_ATTRTYPE_VIRTADDR;
+-        } else if (!strcmp(type, "virtsize")) {
+-                val_len = valc * sizeof(virtual_size_t);
+-                val = vmm_malloc(val_len);
+-                for (i = 0; i < valc; i++) {
+-                        if(is_decimal_string(valv[i]) || is_hex_string(valv[i]))  {
+-                                ((virtual_size_t *)val)[i] = 
+-                                (virtual_size_t)strtoull(valv[i], NULL, 0);
+-                        }
+-                        else{
+-                                vmm_cprintf(cdev, "Error: value(%s) is not attribute type %s\n",
+-                                                        valv[i], type);
+-                                rc = VMM_EFAIL;
+-                                goto done;
+-                        }
+-                }
+-                val_type = VMM_DEVTREE_ATTRTYPE_VIRTSIZE;
+-        } else {
+-                vmm_cprintf(cdev, "Error: Invalid attribute type %s\n", type);
+-                rc = VMM_EFAIL;
+-                goto done;
+-        }
+-        if (val && (val_len > 0)) {
+-                rc = vmm_devtree_setattr(node, name, val,
+-                                         val_type, val_len, FALSE);
+-        }
++        }
++        rc = vmm_devtree_setattr(node, name, val, val_type, val_len, FALSE);
+ done:
+         if (val != NULL) {
+-                //增加判空，禁止vmm_free(NULL)
+                 vmm_free(val);
+         }
+         vmm_devtree_dref_node(node);
+         return rc;
+ }
++
+ static int cmd_devtree_attr_get(struct vmm_chardev *cdev,
+                                 char *path, char *name)
+ {
+@@ -410,12 +376,13 @@
+                 return VMM_EFAIL;
+         }
+         attr = vmm_devtree_getattr(node, name);
+-        vmm_devtree_dref_node(node);
+         if (!attr) {
+                 vmm_cprintf(cdev, "Error: Unable to find attr %s\n", name);
++                vmm_devtree_dref_node(node);
+                 return VMM_EFAIL;
+         }
+         cmd_devtree_print_attribute(cdev, attr, 0);
++        vmm_devtree_dref_node(node);
+         return VMM_OK;
+ }
+ static int cmd_devtree_attr_del(struct vmm_chardev *cdev,
+@@ -480,13 +447,15 @@
+ {
+         int rc;
+         struct vmm_devtree_node *node = vmm_devtree_getnode(path);
+-        struct vmm_devtree_node *src = vmm_devtree_getnode(src_path);
+-        if (!node) {
+-                vmm_cprintf(cdev, "Error: Unable to find node at %s\n", path);
+-                return VMM_EFAIL;
+-        }
++        struct vmm_devtree_node *src;
++        if (!node) {
++                vmm_cprintf(cdev, "Error: Unable to find node at %s\n", path);
++                return VMM_EFAIL;
++        }
++        src = vmm_devtree_getnode(src_path);
+         if (!src) {
+                 vmm_cprintf(cdev, "Error: Unable to find node at %s\n", src_path);
++                vmm_devtree_dref_node(node);
+                 return VMM_EFAIL;
+         }
+         rc = vmm_devtree_copynode(node, name, src);
+@@ -530,7 +499,7 @@
+                 }
+         }
+         if (strcmp(argv[1], "attr") == 0) {
+-                if (strcmp(argv[2], "show") == 0) {
++                if ((strcmp(argv[2], "show") == 0) && (argc == 4)) {
+                         return cmd_devtree_attr_show(cdev, argv[3]);
+                 } else if ((strcmp(argv[2], "set") == 0) && (argc > 6)) {
+                         return cmd_devtree_attr_set(cdev, argv[3], argv[4], 
+@@ -541,16 +510,16 @@
+                         return cmd_devtree_attr_del(cdev, argv[3], argv[4]);
+                 }
+         } else if (strcmp(argv[1], "node") == 0) {
+-                if (strcmp(argv[2], "show") == 0) {
++                if ((strcmp(argv[2], "show") == 0) && (argc == 4)) {
+                         return cmd_devtree_node_show(cdev, argv[3]);
+-                } else  if (strcmp(argv[2], "dump") == 0) {
++                } else  if ((strcmp(argv[2], "dump") == 0) && (argc == 4)) {
+                         return cmd_devtree_node_dump(cdev, argv[3]);
+                 } else if ((strcmp(argv[2], "add") == 0) && (argc == 5)) {
+                         return cmd_devtree_node_add(cdev, argv[3], argv[4]);
+                 } else if ((strcmp(argv[2], "copy") == 0) && (argc == 6)) {
+                         return cmd_devtree_node_copy(cdev, argv[3], 
+                                                         argv[4], argv[5]);
+-                } else if (strcmp(argv[2], "del") == 0) {
++                } else if ((strcmp(argv[2], "del") == 0) && (argc == 4)) {
+                         return cmd_devtree_node_del(cdev, argv[3]);
+                 }
+         }
